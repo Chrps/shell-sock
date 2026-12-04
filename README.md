@@ -129,8 +129,8 @@ Exit codes: the command's own code, or 124 (timed out on the host), 125 (server 
 ## Adding it to a project
 
 ```bash
-python3 install_into.py ../epoka-quote          # install, or update after shell-sock changed
-python3 install_into.py --remove ../epoka-quote # take it out again
+python3 install_into.py /path/to/my_project          # install, or update after shell-sock changed
+python3 install_into.py --remove /path/to/my_project # take it out again
 ```
 
 On Windows, use `python` or `uv run install_into.py` instead of `python3`.
