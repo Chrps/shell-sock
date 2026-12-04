@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""hostrun - run a bash command on the host, after a human approves it.
+
+Usage:
+  hostrun [--name LABEL] [--cwd DIR] [--timeout SECONDS] [--stdin] [--quiet] COMMAND...
+  hostrun --where [PATH]
+  hostrun --mounts
+
+The command goes to the shell-sock server on the host. A human there sees it
+and approves or denies it. If approved, it runs in Git Bash on the host and its
+stdout and stderr stream back here as it prints; the exit code is passed on.
+
+hostrun writes where the request stands to stderr, as lines starting with
+"hostrun:": once when it is waiting for the human, and once when it has been
+approved and is running. So a background run's partial output shows which.
+
+Where it runs: the host folder that holds your current directory, worked out
+from this container's mounts. `hostrun --where` prints that folder without
+asking anyone. `--cwd` picks another folder: a container path is translated,
+anything else (C:/Users/...) is used as given on the host.
+
+Options:
+  --name LABEL       a few words saying what this is for, e.g. "push fix branch";
+                     the queue shows it (default: the Claude session's name)
+  --cwd DIR          folder to run in (default: the current directory)
+  --timeout SECONDS  limit for the command once approved (default 300 = 5 min, max 1800 = 30 min)
+  --stdin            send this process's stdin to the command,
+                     e.g. `printf 'hi' | hostrun --stdin 'cat > note.txt'`
+  --quiet            leave out the "hostrun:" status lines (errors still show)
+  --where [PATH]     print the host path for PATH (default: current directory)
+  --mounts           list every container folder that maps to a host folder
+
+The human may take a while to answer (a request waits up to 60 minutes). Run
+hostrun in the background (Bash run_in_background: true): you are told when it
+finishes, so don't poll. In the foreground, your Bash timeout kills it after at
+most 10 minutes and the request is cancelled.
+
+To stop a request yourself, waiting or running, stop the background task that
+runs hostrun. The server sees the connection drop and kills the command on the
+host.
+
+Exit codes: the command's own code, or
+  124 timed out on the host    125 could not reach the server / server error
+  126 denied by the human      130 cancelled, or killed by the human
+
+Environment: SHELL_SOCK_URL (default http://host.docker.internal:7777).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import posixpath
+import re
+import socket
+import http.client
+import sys
+import urllib.parse
+
+DEFAULT_URL = "http://host.docker.internal:7777"
+CONNECT_TIMEOUT = 10  # seconds
+
+
+def _unescape(field: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def host_mounts(mountinfo: str) -> list[tuple[str, str]]:
+    """(container path, host path) for every bind mount of a Windows drive."""
+    mounts = []
+    for line in mountinfo.splitlines():
+        left, sep, right = line.partition(" - ")
+        fields, tail = left.split(), right.split()
+        if not sep or len(fields) < 5 or len(tail) < 2:
+            continue
+        root, mount_point, source = _unescape(fields[3]), _unescape(fields[4]), _unescape(tail[1])
+        drive = re.fullmatch(r"([A-Za-z]):\\?", source)
+        if not drive:
+            continue
+        host = f"{drive.group(1).upper()}:{root}" if root != "/" else f"{drive.group(1).upper()}:/"
+        mounts.append((mount_point, host))
+    return mounts
+
+
+def read_mounts() -> list[tuple[str, str]]:
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as fh:
+            return host_mounts(fh.read())
+    except OSError:
+        return []
+
+
+def to_host(path: str, mounts: list[tuple[str, str]]) -> tuple[str, str] | None:
+    """Host path and project name for a container path, or None."""
+    path = posixpath.normpath(posixpath.abspath(path))
+    best = None
+    for mount_point, host in mounts:
+        if path == mount_point or path.startswith(mount_point.rstrip("/") + "/"):
+            if best is None or len(mount_point) > len(best[0]):
+                best = (mount_point, host)
+    if best is None:
+        return None
+    mount_point, host = best
+    rest = path[len(mount_point):].lstrip("/")
+    host_path = host.rstrip("/") + ("/" + rest if rest else "")
+    return host_path, posixpath.basename(mount_point) or mount_point
+
+
+def claude_session() -> tuple[str | None, str | None]:
+    """(name, short id) of the Claude Code session running this, if any.
+
+    Claude Code gives its commands CLAUDE_CODE_SESSION_ID. The session's
+    transcript holds its name: a "custom-title" entry when renamed, otherwise an
+    "ai-title" one; the last of each counts.
+    """
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+    if not re.fullmatch(r"[0-9A-Za-z-]{8,64}", sid):
+        return None, None
+    config = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    titles: dict[str, str] = {}
+    try:
+        projects = os.path.join(config, "projects")
+        for folder in os.listdir(projects):
+            path = os.path.join(projects, folder, sid + ".jsonl")
+            if not os.path.isfile(path):
+                continue
+            with open(path, "rb") as fh:
+                for line in fh:
+                    if b'"custom-title"' not in line and b'"ai-title"' not in line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if entry.get("type") == "custom-title" and entry.get("customTitle"):
+                        titles["custom"] = str(entry["customTitle"])
+                    elif entry.get("type") == "ai-title" and entry.get("aiTitle"):
+                        titles["ai"] = str(entry["aiTitle"])
+            break
+    except OSError:
+        pass
+    return titles.get("custom") or titles.get("ai"), sid[:8]
+
+
+def fail(message: str, code: int) -> None:
+    sys.stderr.write(f"hostrun: {message}\n")
+    sys.exit(code)
+
+
+def parse(argv: list[str]) -> dict:
+    opts = {"quiet": False, "name": None, "cwd": None, "timeout": 300, "stdin": False, "where": None, "mounts": False, "cmd": []}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            opts["cmd"] = argv[i + 1:]
+            break
+        if arg in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        if arg == "--where":
+            nxt = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("--") else None
+            opts["where"] = nxt or "."
+            i += 2 if nxt else 1
+            continue
+        if arg == "--mounts":
+            opts["mounts"] = True
+        elif arg == "--quiet":
+            opts["quiet"] = True
+        elif arg == "--stdin":
+            opts["stdin"] = True
+        elif arg in ("--name", "--cwd", "--timeout"):
+            if i + 1 >= len(argv):
+                fail(f"{arg} needs a value", 2)
+            opts[arg[2:]] = argv[i + 1]
+            i += 1
+        elif arg.startswith("--"):
+            fail(f"unknown option {arg} (see hostrun --help)", 2)
+        else:
+            opts["cmd"] = argv[i:]
+            break
+        i += 1
+    return opts
+
+
+def main(argv: list[str]) -> None:
+    opts = parse(argv)
+    mounts = read_mounts()
+
+    if opts["mounts"]:
+        if not mounts:
+            fail("no host folders are mounted in this container", 1)
+        for mount_point, host in mounts:
+            print(f"{mount_point}\t{host}")
+        return
+
+    if opts["where"] is not None:
+        found = to_host(opts["where"], mounts)
+        if not found:
+            fail(f"{opts['where']} is not inside a folder mounted from the host", 1)
+        print(found[0])
+        return
+
+    cmd = " ".join(opts["cmd"]).strip()
+    if not cmd:
+        fail("no command given (see hostrun --help)", 2)
+    try:
+        timeout = int(opts["timeout"])
+    except ValueError:
+        fail("--timeout must be a whole number of seconds", 2)
+
+    project = None
+    if opts["cwd"] and not opts["cwd"].startswith("/"):
+        cwd = opts["cwd"]  # already a host path
+    else:
+        found = to_host(opts["cwd"] or os.getcwd(), mounts)
+        if found:
+            cwd, project = found
+        elif opts["cwd"]:
+            cwd = opts["cwd"]  # e.g. /c/Users/... in Git Bash form
+        else:
+            fail(f"{os.getcwd()} has no host equivalent; pass --cwd with a host folder", 2)
+
+    body = {
+        "cmd": cmd,
+        "cwd": cwd,
+        "stdin": sys.stdin.read() if opts["stdin"] else None,
+        "timeout": timeout,
+        "name": " ".join((opts["name"] or "").split()) or None,
+        "project": project or (to_host(os.getcwd(), mounts) or (None, "?"))[1],
+        "container": socket.gethostname(),
+    }
+    body["session"], body["session_id"] = claude_session()
+    def note(text: str) -> None:
+        if not opts["quiet"]:
+            sys.stderr.write(f"hostrun: {text}\n")
+            sys.stderr.flush()
+
+    url = os.environ.get("SHELL_SOCK_URL", DEFAULT_URL).rstrip("/")
+    parts = urllib.parse.urlsplit(url)
+    # The reply is JSON lines: {"out": ...} / {"err": ...} as the command prints,
+    # then one {"status": ...}. Output is passed on as it arrives.
+    result: dict = {}
+    try:
+        # Connecting gets CONNECT_TIMEOUT; the server answers with headers at
+        # once, and after that the wait for the human has no limit here.
+        conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=CONNECT_TIMEOUT)
+        try:
+            conn.request("POST", "/run", json.dumps(body).encode(), {"Content-Type": "application/json"})
+            sock = conn.sock  # the response takes it over, so keep hold of it here
+            resp = conn.getresponse()
+        except socket.gaierror:
+            fail(f"cannot find the host: {parts.hostname} does not resolve in this container", 125)
+        except TimeoutError:
+            fail(f"no answer from {url} within {CONNECT_TIMEOUT}s: this container probably has no route to the host", 125)
+        except ConnectionRefusedError:
+            fail(f"nothing is listening at {url}: is the shell-sock server running on the host?", 125)
+        sock.settimeout(None)
+        if resp.status == 200:
+            note("waiting for approval on the host")
+        with resp:
+            for raw in resp:
+                event = json.loads(raw)
+                if "out" in event:
+                    sys.stdout.write(event["out"])
+                    sys.stdout.flush()
+                elif "err" in event:
+                    sys.stderr.write(event["err"])
+                    sys.stderr.flush()
+                elif "state" in event:
+                    if event["state"] == "running":
+                        note(f"approved; running on the host (run limit {timeout}s)")
+                else:
+                    result = event
+    except OSError as exc:
+        fail(f"lost the connection to the shell-sock server at {url} ({exc})", 125)
+    except ValueError:
+        fail("the server sent something that is not JSON", 125)
+    except KeyboardInterrupt:
+        fail("cancelled", 130)
+
+    status = result.get("status")
+    if not result:
+        fail("the server closed the connection without a result (was it stopped?)", 125)
+    if status == "done":
+        sys.exit((result.get("exit_code") or 0) & 0xFF)
+    if status == "timeout":
+        fail(f"timed out after {timeout}s on the host; output above is partial", 124)
+    if status == "denied":
+        fail(f"denied on the host: {result.get('reason', '')}", 126)
+    if status in ("cancelled", "killed"):
+        fail(f"{status}: {result.get('reason', '')}", 130)
+    fail(result.get("reason") or f"unexpected reply: {result}", 125)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
